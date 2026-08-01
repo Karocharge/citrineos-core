@@ -1,0 +1,1046 @@
+# CitrineOS Core — AWS EC2 Deployment Guide
+
+Step-by-step guide to deploy **CitrineOS Core** (OCPP server, Operator UI, PostgreSQL, RabbitMQ, Hasura, and file storage) on a single **Amazon EC2** instance using Docker.
+
+This document lives **outside** the `citrineos-core` repository so you can follow it without modifying project source.
+
+---
+
+## Table of Contents
+
+1. [What You Are Deploying](#1-what-you-are-deploying)
+2. [Architecture Overview](#2-architecture-overview)
+3. [Prerequisites](#3-prerequisites)
+4. [Choose a Deployment Path](#4-choose-a-deployment-path)
+5. [Phase 1 — Plan Your AWS Resources](#5-phase-1--plan-your-aws-resources)
+6. [Phase 2 — Launch the EC2 Instance](#6-phase-2--launch-the-ec2-instance)
+7. [Phase 3 — Configure Networking (Security Group)](#7-phase-3--configure-networking-security-group)
+8. [Phase 4 — Connect to the Instance](#8-phase-4--connect-to-the-instance)
+9. [Phase 5 — Install Docker and Git](#9-phase-5--install-docker-and-git)
+10. [Phase 6 — Clone CitrineOS Core](#10-phase-6--clone-citrineos-core)
+11. [Phase 7 — Deploy the Stack](#11-phase-7--deploy-the-stack)
+12. [Phase 8 — Verify the Deployment](#12-phase-8--verify-the-deployment)
+13. [Phase 9 — Configure the Operator UI for Your Public URL](#13-phase-9--configure-the-operator-ui-for-your-public-url)
+14. [Phase 10 — Add Nginx Reverse Proxy (Recommended)](#14-phase-10--add-nginx-reverse-proxy-recommended)
+15. [Phase 11 — Enable HTTPS with Let's Encrypt](#15-phase-11--enable-https-with-lets-encrypt)
+16. [Phase 12 — Auto-Start on Reboot](#16-phase-12--auto-start-on-reboot)
+17. [Phase 13 — Production Hardening](#17-phase-13--production-hardening)
+18. [Optional — Use AWS Managed Services](#18-optional--use-aws-managed-services)
+19. [Bring a Charging Station Online](#19-bring-a-charging-station-online)
+20. [Reference — Ports](#20-reference--ports)
+21. [Reference — Environment Variables](#21-reference--environment-variables)
+22. [Troubleshooting](#22-troubleshooting)
+
+---
+
+## 1. What You Are Deploying
+
+CitrineOS Core is an open-source **Charging Station Management System (CSMS)**. On EC2 you will run these components:
+
+| Component | Docker service name | Purpose |
+|-----------|---------------------|---------|
+| **CitrineOS Server** | `citrine` | OCPP WebSocket endpoints, REST APIs, database migrations |
+| **Operator UI** | `citrine-ui` | Web dashboard for operators (Next.js + Refine) |
+| **PostgreSQL + PostGIS** | `ocpp-db` | Primary database for CitrineOS and Hasura |
+| **RabbitMQ** | `amqp-broker` | Message broker for inter-module communication |
+| **Hasura GraphQL Engine** | `graphql-engine` | GraphQL API used by the Operator UI |
+| **MinIO** (default) | `minio` | S3-compatible file storage for development/small deployments |
+
+After deployment:
+
+- Operator UI: `http://<your-host>:3000`
+- Server Swagger docs: `http://<your-host>:8080/docs`
+- Hasura console: `http://<your-host>:8090`
+- OCPP WebSocket (no auth): `ws://<your-host>:8081/<station-id>`
+
+---
+
+## 2. Architecture Overview
+
+```text
+┌───────────────────┐                         ┌───────────────────┐
+│ Charging Stations │                         │   Operator UI     │
+│  (OCPP 1.6 &      │                         │ (Next.js + Refine)│
+│   2.0.1)          │                         └───┬───────────┬───┘
+└────────┬──────────┘                  REST (Data │           │ GraphQL
+         │ WebSocket                & Message API)│           │
+         ▼                                        ▼           ▼
+┌───────────────────┐                 ┌───────────────────┐ ┌──────────────┐
+│  CitrineOS Server │                 │  CitrineOS Server │ │   Hasura     │
+│  (OCPP Router)    │                 │   (HTTP / REST)   │ │GraphQL Engine│
+└────────┬──────────┘                 └───────────────────┘ └──────┬───────┘
+         │                                                         │
+   ┌─────┴─────────┐                    ┌─────────────┐            │
+   ▼               ▼                    │ File Storage│            ▼
+┌─────────────┐ ┌─────────────┐         │ (MinIO / S3)│      ┌─────────────┐
+│ RabbitMQ    │ │ PostgreSQL  │         └─────────────┘      │ PostgreSQL  │
+│             │ │ (PostGIS)   │                              │ (same DB)   │
+└─────────────┘ └─────────────┘                              └─────────────┘
+```
+
+**Data flow in short:**
+
+1. Charging stations connect to CitrineOS over **WebSocket** (ports 8081, 8082, 8443, or 8444).
+2. CitrineOS persists data in **PostgreSQL** and routes messages through **RabbitMQ**.
+3. The Operator UI reads data from **Hasura** (GraphQL) and sends commands to CitrineOS (REST).
+4. Files (certificates, firmware, etc.) are stored in **MinIO** (default) or **Amazon S3** (production).
+
+---
+
+## 3. Prerequisites
+
+Before you start, gather:
+
+- [ ] **AWS account** with permission to create EC2 instances, security groups, and Elastic IPs
+- [ ] **SSH key pair** (`.pem` file) for EC2 access
+- [ ] **Domain name** (recommended for HTTPS and secure WebSockets `wss://`)
+- [ ] **Local tools:** `ssh`, a web browser, and optionally `curl`
+
+**Recommended EC2 sizing (single-instance, testing/small production):**
+
+| Resource | Recommendation | Why |
+|----------|----------------|-----|
+| Instance type | `t3.medium` (2 vCPU, 4 GB RAM) minimum | Docker runs 6+ containers; first build needs memory |
+| Architecture | `x86_64` (Intel/AMD) | PostGIS image in compose is pinned to `linux/amd64` |
+| OS | Ubuntu 22.04 LTS or Amazon Linux 2023 | Well-supported for Docker |
+| Root volume | 40–80 GB gp3 EBS | Images, database, RabbitMQ, and MinIO data grow over time |
+
+**Estimated monthly cost (single `t3.medium` in us-east-1):** ~$30/month + EBS storage.
+
+---
+
+## 4. Choose a Deployment Path
+
+There are two supported ways to deploy on EC2.
+
+### Path A — Backend only (recommended starting point)
+
+Use `apps/Server/docker-compose.yml` inside the cloned repo.
+
+| Pros | Cons |
+|------|------|
+| Correct Linux paths (no case-sensitivity issues) | Operator UI not included — deploy separately |
+| Builds server from source; easy to customize | First build takes 10–20 minutes |
+| Used by CitrineOS CI | |
+
+### Path B — Full stack from published images
+
+Use root `docker-compose.yml` with pre-built images from `ghcr.io`.
+
+| Pros | Cons |
+|------|------|
+| Fastest startup (no server build) | Has a Linux path bug (`apps/server` vs `apps/Server`) — must fix with symlink |
+| Includes Operator UI container | Published UI image uses `localhost` URLs — rebuild UI for production |
+
+**This guide uses Path A for the core stack**, then adds the Operator UI in [Phase 9](#13-phase-9--configure-the-operator-ui-for-your-public-url). Path B is documented in [Appendix A](#appendix-a--full-stack-from-published-images-path-b).
+
+---
+
+## 5. Phase 1 — Plan Your AWS Resources
+
+### Step 5.1 — Pick a region
+
+Choose an AWS region close to your chargers and operators (e.g. `us-east-1`).
+
+**What this does:** All resources (EC2, EBS, Elastic IP) will live in that region. Latency and data residency depend on this choice.
+
+### Step 5.2 — Decide on a hostname strategy
+
+| Approach | Example | Best for |
+|----------|---------|----------|
+| Elastic IP only | `http://54.123.45.67:3000` | Quick testing |
+| Single subdomain | `https://csms.example.com` | Production with Nginx + TLS |
+| Split subdomains | `ocpp.example.com` + `app.example.com` | Larger deployments |
+
+**What this does:** You need a stable public address so charging stations and browsers can reach CitrineOS after restarts.
+
+### Step 5.3 — Allocate an Elastic IP (recommended)
+
+1. In the AWS Console, go to **EC2 → Elastic IPs → Allocate Elastic IP address**.
+2. Associate it with your instance after launch (Phase 2).
+
+**What this does:** A normal EC2 public IP changes when you stop/start the instance. An Elastic IP stays fixed, which matters for charger WebSocket URLs and DNS records.
+
+---
+
+## 6. Phase 2 — Launch the EC2 Instance
+
+### Step 6.1 — Open EC2 Launch Instance
+
+1. AWS Console → **EC2 → Instances → Launch instances**.
+
+### Step 6.2 — Configure the instance
+
+| Setting | Value |
+|---------|-------|
+| Name | `citrineos-core` |
+| AMI | Ubuntu Server 22.04 LTS (64-bit x86) |
+| Instance type | `t3.medium` or larger |
+| Key pair | Select or create your `.pem` key |
+| Network | Default VPC is fine for testing |
+| Auto-assign public IP | Enable |
+| Storage | 40 GB gp3 (minimum) |
+
+**What this does:** Creates a virtual machine that will host all Docker containers.
+
+### Step 6.3 — Configure the security group
+
+Create a new security group (detailed rules in [Phase 3](#7-phase-3--configure-networking-security-group)). For now, allow:
+
+- **SSH (22)** from your IP only
+- **HTTP (80)** and **HTTPS (443)** from anywhere (for Nginx later)
+
+Do **not** open application ports to the world yet — you will refine rules in Phase 3.
+
+### Step 6.4 — Launch and associate Elastic IP
+
+1. Click **Launch instance**.
+2. Wait until status is **Running**.
+3. **EC2 → Elastic IPs → Actions → Associate Elastic IP address** → select your instance.
+
+**What this does:** Your instance is reachable at a fixed public IP for SSH and (later) OCPP/UI traffic.
+
+---
+
+## 7. Phase 3 — Configure Networking (Security Group)
+
+Edit the instance security group inbound rules.
+
+### Step 7.1 — Rules for administration (restrict tightly)
+
+| Type | Port | Source | Purpose |
+|------|------|--------|---------|
+| SSH | 22 | Your IP (`x.x.x.x/32`) | Remote shell access |
+
+**What this does:** Only you can SSH in. Never use `0.0.0.0/0` for SSH in production.
+
+### Step 7.2 — Rules for web traffic (via Nginx)
+
+| Type | Port | Source | Purpose |
+|------|------|--------|---------|
+| HTTP | 80 | `0.0.0.0/0` | Certbot + HTTP redirect |
+| HTTPS | 443 | `0.0.0.0/0` | Operator UI, API, Hasura, OCPP over TLS |
+
+**What this does:** Browsers and chargers reach Nginx on standard web ports. Nginx proxies to local Docker ports.
+
+### Step 7.3 — Rules for direct access (testing only)
+
+If you are **not** using Nginx yet, temporarily open:
+
+| Type | Port | Source | Purpose                    |
+|------|------|--------|----------------------------|
+| Custom TCP | 3000 | Your IP | Operator UI (Not required) |
+| Custom TCP | 8080 | Your IP | CitrineOS REST / Swagger   |
+| Custom TCP | 8081 | `0.0.0.0/0` | OCPP WebSocket (chargers)  |
+| Custom TCP | 8090 | Your IP | Hasura console             |
+
+**What this does:** Lets you verify services before setting up Nginx and TLS.
+
+### Step 7.4 — Do NOT expose these publicly
+
+| Port | Service | Keep |
+|------|---------|------|
+| 5432 | PostgreSQL | Internal / Docker network only |
+| 5672 | RabbitMQ AMQP | Internal only |
+| 15672 | RabbitMQ management | Your IP only, or VPN |
+| 9000 / 9001 | MinIO | Internal only |
+| 9229 | Node.js debugger | Never expose |
+
+**What this does:** Prevents database and broker compromise from the public internet.
+
+---
+
+## 8. Phase 4 — Connect to the Instance
+
+### Step 8.1 — Set key permissions (on your laptop)
+
+```bash
+chmod 400 /path/to/your-key.pem
+```
+
+**What this does:** SSH refuses to use a key file that is readable by other users.
+
+### Step 8.2 — SSH into the instance
+
+Replace `<ELASTIC_IP>` with your Elastic IP:
+
+```bash
+ssh -i /path/to/your-key.pem ubuntu@<ELASTIC_IP>
+```
+
+For Amazon Linux, the user is `ec2-user` instead of `ubuntu`.
+
+**What this does:** Opens a remote shell on your EC2 instance. All following commands run on the instance unless noted.
+
+---
+
+## 9. Phase 5 — Install Docker and Git
+
+Run these commands on the EC2 instance.
+
+### Step 9.1 — Update the system
+
+```bash
+sudo apt update && sudo apt upgrade -y
+```
+
+**What this does:** Applies security patches and refreshes package lists.
+
+### Step 9.2 — Install Docker
+
+```bash
+curl -fsSL https://get.docker.com -o get-docker.sh
+sudo sh get-docker.sh
+sudo usermod -aG docker $USER
+```
+
+**What this does:** Installs Docker Engine and adds your user to the `docker` group so you can run containers without `sudo`.
+
+### Step 9.3 — Install Docker Compose plugin and Git
+
+```bash
+sudo apt install -y docker-compose-plugin git
+```
+
+Verify:
+
+```bash
+docker --version
+docker compose version
+```
+
+**What this does:** `docker compose` orchestrates the multi-container CitrineOS stack. Git clones the source repository.
+
+### Step 9.4 — Apply group membership
+
+Log out and SSH back in:
+
+```bash
+exit
+```
+
+```bash
+ssh -i /path/to/your-key.pem ubuntu@<ELASTIC_IP>
+```
+
+Test Docker:
+
+```bash
+docker ps
+```
+
+**What this does:** Group changes only take effect in a new login session.
+
+---
+
+## 10. Phase 6 — Clone CitrineOS Core
+
+### Step 10.1 — Create a working directory
+
+```bash
+mkdir -p ~/citrine && cd ~/citrine
+```
+
+**What this does:** Keeps deployment files organized under your home directory.
+
+### Step 10.2 — Clone the repository
+
+```bash
+git clone https://github.com/citrineos/citrineos-core.git
+cd citrineos-core
+```
+
+**What this does:** Downloads the monorepo containing the server, Operator UI, migrations, and Docker Compose files.
+
+### Step 10.3 — Create persistent data directories
+
+```bash
+mkdir -p apps/Server/data/postgresql/pgdata
+mkdir -p apps/Server/data/rabbitmq
+mkdir -p apps/Server/data/minio
+```
+
+**What this does:** EBS-backed folders for database, queue, and file storage so data survives container restarts.
+
+---
+
+## 11. Phase 7 — Deploy the Stack
+
+### Step 11.1 — Navigate to the Server compose directory
+
+```bash
+cd ~/citrine/citrineos-core/apps/Server
+```
+
+**What this does:** Uses `apps/Server/docker-compose.yml`, which has correct Linux paths and includes Hasura metadata at `./hasura-metadata`.
+
+### Step 11.2 — Review default environment (optional)
+
+The compose file sets these important variables for the `citrine` service:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `APP_ENV` | `docker` | Loads `docker.ts` server configuration |
+| `DB_STRATEGY` | `migrate` | Runs Sequelize migrations on startup (production-safe) |
+| `BOOTSTRAP_CITRINEOS_DATABASE_HOST` | `ocpp-db` | Points to the PostgreSQL container |
+| `BOOTSTRAP_CITRINEOS_FILE_ACCESS_TYPE` | `local` | Uses local/MinIO storage |
+| `CONFIG_CITRINEOS_WIPE_FILE_ON_START` | `true` | Resets config file on each start — **remove for production** |
+
+**What this does:** Understanding these helps when you customize for production in Phase 13.
+
+### Step 11.3 — Build and start all services
+
+First run builds the server image (10–20 minutes on `t3.medium`):
+
+```bash
+docker compose up -d --build
+```
+
+**What this does:** Starts six services in order:
+
+1. `ocpp-db` — waits until PostgreSQL is healthy
+2. `amqp-broker` — waits until RabbitMQ is healthy
+3. `minio` + `minio-init` — S3-compatible storage
+4. `citrine` — builds server, runs migrations, starts OCPP + REST
+5. `graphql-engine` — applies Hasura metadata after server is healthy
+
+### Step 11.4 — Watch startup progress
+
+```bash
+docker compose ps
+```
+
+Wait until `citrine` and `graphql-engine` show **(healthy)**. First boot can take 2–5 minutes while migrations run.
+
+Follow logs if needed:
+
+```bash
+docker compose logs -f citrine
+```
+
+Press `Ctrl+C` to stop following.
+
+**What this does:** Migrations create all database tables before Hasura and the UI can work correctly.
+
+---
+
+## 12. Phase 8 — Verify the Deployment
+
+Run these checks **on the EC2 instance**.
+
+### Step 12.1 — Check container health
+
+```bash
+docker compose ps
+```
+
+All services should be `Up` and key services `healthy`.
+
+**What this does:** Confirms Docker healthchecks passed.
+
+### Step 12.2 — Test CitrineOS HTTP API
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/health/ready
+```
+
+Expected: `200`
+
+```bash
+curl -s http://localhost:8080/docs
+```
+
+Expected: HTML (Swagger UI page).
+
+**What this does:** Verifies the REST API and health endpoint are listening.
+
+### Step 12.3 — Test Hasura
+
+```bash
+curl -s http://localhost:8090/healthz
+```
+
+Expected: `OK`
+
+**What this does:** Confirms Hasura is connected to PostgreSQL and serving GraphQL.
+
+### Step 12.4 — Test from your laptop (if ports are open)
+
+Replace `<ELASTIC_IP>`:
+
+```bash
+curl -s http://<ELASTIC_IP>:8080/health/ready
+curl -s http://<ELASTIC_IP>:8090/healthz
+```
+
+**What this does:** Confirms security group rules allow external access.
+
+### Step 12.5 — Open the Operator UI (after Phase 9)
+
+The backend-only compose file does **not** start the UI. Complete Phase 9 to add it.
+
+---
+
+## 13. Phase 9 — Configure the Operator UI for Your Public URL
+
+The Operator UI is a Next.js app. Variables prefixed with `NEXT_PUBLIC_` are **embedded at build time**. You must rebuild the UI image with your EC2 IP or domain.
+
+### Step 13.1 — Create a UI environment file on EC2
+
+Create `~/citrine/citrineos-core/apps/operator-ui/.env.production` (this file is gitignored):
+
+```bash
+cat > ~/citrine/citrineos-core/apps/operator-ui/.env.production <<'EOF'
+# Replace with your Elastic IP or domain
+NEXT_PUBLIC_API_URL=http://<YOUR_HOST>:8090/v1/graphql
+NEXT_PUBLIC_WS_URL=ws://<YOUR_HOST>:8090/v1/graphql
+NEXT_PUBLIC_CITRINE_CORE_URL=http://<YOUR_HOST>:8080
+NEXT_PUBLIC_ADMIN_EMAIL=admin@citrineos.com
+ADMIN_PASSWORD=CitrineOS!
+NEXTAUTH_URL=http://<YOUR_HOST>:3000
+NEXTAUTH_SECRET=change-me-to-a-long-random-string
+NEXT_PUBLIC_AUTH_PROVIDER=generic
+NEXT_PUBLIC_TENANT_ID=1
+EOF
+```
+
+Replace `<YOUR_HOST>` with your Elastic IP (e.g. `54.123.45.67`) or domain (e.g. `app.example.com`).
+
+**What this does:** Tells the UI where to find Hasura, CitrineOS, and how to authenticate operators.
+
+> **After Nginx + HTTPS (Phase 10–11):** Update URLs to `https://` and `wss://`, then rebuild the UI.
+
+### Step 13.2 — Build the Operator UI Docker image
+
+From the monorepo root:
+
+```bash
+cd ~/citrine/citrineos-core
+
+# Load build-time env vars and build
+export $(grep -v '^#' apps/operator-ui/.env.production | xargs)
+docker build -f apps/operator-ui/Dockerfile -t citrineos-operator-ui:ec2 .
+```
+
+Build takes 5–15 minutes.
+
+**What this does:** Compiles Next.js with your public URLs baked in.
+
+### Step 13.3 — Run the UI container
+
+```bash
+docker run -d \
+  --name citrine-ui \
+  --network server_default \
+  -p 3000:3000 \
+  --restart unless-stopped \
+  citrineos-operator-ui:ec2
+```
+
+> **Note:** Docker Compose creates a network named `<directory>_default`. After `cd apps/Server`, the network is usually `server_default`. Verify with `docker network ls`.
+
+**What this does:** Starts the UI on port 3000, connected to the same Docker network as Hasura and CitrineOS.
+
+### Step 13.4 — Verify the UI
+
+Open in your browser:
+
+```
+http://<YOUR_HOST>:3000
+```
+
+Log in with the email and password from `.env.production` (generic auth provider).
+
+**What this does:** Confirms end-to-end connectivity: browser → UI → Hasura/CitrineOS.
+
+---
+
+## 14. Phase 10 — Add Nginx Reverse Proxy (Recommended)
+
+Nginx provides a single HTTPS entry point and path-based routing. This is important for production and for secure WebSockets (`wss://`).
+
+### Step 14.1 — Install Nginx
+
+```bash
+sudo apt install -y nginx
+```
+
+**What this does:** Installs the reverse proxy that will sit in front of Docker services.
+
+### Step 14.2 — Point DNS to your Elastic IP
+
+Create DNS A records (example):
+
+| Record | Type | Value |
+|--------|------|-------|
+| `csms.example.com` | A | `<ELASTIC_IP>` |
+
+Use one subdomain for everything, or split `app.example.com` and `ocpp.example.com`.
+
+**What this does:** Lets Let's Encrypt issue certificates and gives chargers a stable hostname.
+
+### Step 14.3 — Create Nginx site configuration
+
+Replace `csms.example.com` with your domain:
+
+```bash
+sudo tee /etc/nginx/sites-available/citrineos > /dev/null <<'EOF'
+server {
+    listen 80;
+    server_name csms.example.com;
+
+    # Operator UI (port 3000)
+    location / {
+        proxy_pass http://localhost:3000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # CitrineOS REST API (port 8080)
+    location /api/ {
+        proxy_pass http://localhost:8080/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
+
+    # Hasura GraphQL (port 8090)
+    location /hasura/ {
+        proxy_pass http://localhost:8090/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # OCPP WebSocket without auth (port 8081)
+    location /ocpp/ {
+        proxy_pass http://localhost:8081/;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "Upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
+EOF
+```
+
+**What this does:**
+
+| Path | Proxies to | Used by |
+|------|------------|---------|
+| `/` | UI :3000 | Operators |
+| `/api/` | CitrineOS :8080 | REST clients, UI commands |
+| `/hasura/` | Hasura :8090 | GraphQL (if routed through Nginx) |
+| `/ocpp/` | WebSocket :8081 | Charging stations |
+
+### Step 14.4 — Enable the site
+
+```bash
+sudo ln -sf /etc/nginx/sites-available/citrineos /etc/nginx/sites-enabled/
+sudo rm -f /etc/nginx/sites-enabled/default
+sudo nginx -t
+sudo systemctl reload nginx
+```
+
+**What this does:** Activates the config and reloads Nginx without downtime.
+
+### Step 14.5 — Update UI env for Nginx paths (then rebuild)
+
+If using path-based routing, update `.env.production`:
+
+```env
+NEXT_PUBLIC_API_URL=https://csms.example.com/hasura/v1/graphql
+NEXT_PUBLIC_WS_URL=wss://csms.example.com/hasura/v1/graphql
+NEXT_PUBLIC_CITRINE_CORE_URL=https://csms.example.com/api
+NEXTAUTH_URL=https://csms.example.com
+```
+
+Rebuild and restart the UI container (repeat Step 13.2–13.3).
+
+**What this does:** Ensures the browser calls the same host and paths that Nginx exposes.
+
+---
+
+## 15. Phase 11 — Enable HTTPS with Let's Encrypt
+
+### Step 15.1 — Install Certbot
+
+```bash
+sudo apt install -y certbot python3-certbot-nginx
+```
+
+**What this does:** Installs the tool that obtains free TLS certificates.
+
+### Step 15.2 — Obtain a certificate
+
+```bash
+sudo certbot --nginx -d csms.example.com
+```
+
+Follow the prompts (email, agree to terms, redirect HTTP → HTTPS).
+
+**What this does:** Certbot edits your Nginx config to add SSL and auto-renewal.
+
+### Step 15.3 — Verify HTTPS
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" https://csms.example.com/api/health/ready
+```
+
+**What this does:** Confirms TLS termination works end-to-end.
+
+### Step 15.4 — Charger WebSocket URL
+
+With this Nginx layout, chargers connect to:
+
+```
+wss://csms.example.com/ocpp/<STATION_ID>
+```
+
+**What this does:** OCPP stations require stable `wss://` URLs in production.
+
+---
+
+## 16. Phase 12 — Auto-Start on Reboot
+
+### Step 16.1 — Create a systemd unit for the backend stack
+
+```bash
+sudo tee /etc/systemd/system/citrineos.service > /dev/null <<'EOF'
+[Unit]
+Description=CitrineOS Docker Compose Stack
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/home/ubuntu/citrine/citrineos-core/apps/Server
+ExecStart=/usr/bin/docker compose up -d
+ExecStop=/usr/bin/docker compose down
+User=ubuntu
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable citrineos.service
+```
+
+Adjust `User` and paths if you are not `ubuntu`.
+
+**What this does:** After an EC2 reboot, Docker Compose brings the backend stack back automatically.
+
+### Step 16.2 — UI container restart policy
+
+The UI was started with `--restart unless-stopped`, so Docker restarts it automatically.
+
+**What this does:** Full stack recovery without manual intervention.
+
+---
+
+## 17. Phase 13 — Production Hardening
+
+Apply these changes before running real chargers in production.
+
+### Step 17.1 — Change default passwords
+
+| Component | Default | Action |
+|-----------|---------|--------|
+| PostgreSQL | `citrine` / `citrine` | Set strong `POSTGRES_PASSWORD` in compose |
+| RabbitMQ | `guest` / `guest` | Set `RABBITMQ_DEFAULT_USER` / `PASS` |
+| MinIO | `minioadmin` | Change `MINIO_ROOT_USER` / `PASSWORD` |
+| Operator UI | `CitrineOS!` | Set strong `ADMIN_PASSWORD` |
+
+After changing PostgreSQL credentials, update `HASURA_GRAPHQL_DATABASE_URL` and `BOOTSTRAP_CITRINEOS_DATABASE_*` to match.
+
+**What this does:** Prevents trivial credential attacks.
+
+### Step 17.2 — Disable development-only settings
+
+In `apps/Server/docker-compose.yml`, change or remove:
+
+```yaml
+CONFIG_CITRINEOS_WIPE_FILE_ON_START: "false"   # was "true"
+```
+
+For Hasura:
+
+```yaml
+HASURA_GRAPHQL_DEV_MODE: "false"
+HASURA_GRAPHQL_ENABLE_CONSOLE: "false"   # or restrict by IP
+```
+
+**What this does:** Preserves server configuration across restarts and reduces attack surface.
+
+### Step 17.3 — Use Amazon S3 instead of MinIO
+
+Set on the `citrine` service:
+
+```yaml
+BOOTSTRAP_CITRINEOS_FILE_ACCESS_TYPE: "s3"
+BOOTSTRAP_CITRINEOS_FILE_ACCESS_S3_REGION: "us-east-1"
+BOOTSTRAP_CITRINEOS_FILE_ACCESS_S3_DEFAULT_BUCKET_NAME: "your-citrineos-bucket"
+```
+
+Attach an **IAM role** to the EC2 instance with S3 access instead of hard-coding keys.
+
+**What this does:** Durable, scalable file storage without running MinIO on the instance.
+
+### Step 17.4 — Restrict security groups
+
+- Close direct ports 3000, 8080, 8081, 8090 to the internet.
+- Allow only **443** (and **80** for redirect) via Nginx.
+- Keep SSH restricted to your IP.
+
+**What this does:** All traffic goes through TLS-terminated Nginx.
+
+### Step 17.5 — Enable backups
+
+- **EBS snapshots** for `apps/Server/data/postgresql/pgdata`
+- Or migrate PostgreSQL to **Amazon RDS** with automated backups (see Phase 18)
+
+**What this does:** Protects against data loss from instance failure.
+
+### Step 17.6 — Set up monitoring
+
+- Use **CloudWatch** for CPU, memory, disk
+- Poll `GET /health/ready` on port 8080 for ALB health checks if you add a load balancer later
+
+**What this does:** Alerts you before disk or memory exhaustion stops chargers from connecting.
+
+---
+
+## 18. Optional — Use AWS Managed Services
+
+For larger production deployments, replace containers with managed AWS services.
+
+| Component | Container today | AWS replacement | Config change |
+|-----------|-----------------|-----------------|---------------|
+| PostgreSQL | `ocpp-db` | **RDS PostgreSQL** + PostGIS extension | `BOOTSTRAP_CITRINEOS_DATABASE_HOST=<rds-endpoint>` |
+| RabbitMQ | `amqp-broker` | **Amazon MQ for RabbitMQ** | `CITRINEOS_util_messageBroker_amqp_url=amqps://...` |
+| File storage | `minio` | **Amazon S3** | `BOOTSTRAP_CITRINEOS_FILE_ACCESS_TYPE=s3` |
+| Cache (optional) | In-memory | **ElastiCache Redis** | Configure in server runtime config |
+
+**What this does:** Offloads operations (patching, backups, scaling) to AWS managed services.
+
+### RDS PostGIS quick notes
+
+1. Create RDS PostgreSQL 16 instance.
+2. Enable PostGIS: `CREATE EXTENSION postgis;`
+3. Create database `citrine` and user with appropriate grants.
+4. Point CitrineOS bootstrap env vars at the RDS endpoint.
+5. Remove the `ocpp-db` service from compose or scale it to zero.
+
+---
+
+## 19. Bring a Charging Station Online
+
+After deployment, use the Operator UI to register infrastructure:
+
+1. **Create a Location** — physical site for chargers.
+2. **Add a Charging Station** — set the station ID to match what the charger uses in its WebSocket URL.
+3. **Add EVSEs and Connectors** — model the hardware.
+4. **Add an Authorization (ID token)** — for testing sessions.
+5. **Point the charger** at `ws://<host>:8081/<station-id>` or `wss://csms.example.com/ocpp/<station-id>`.
+
+Detailed UI steps: see `citrineos-core/apps/operator-ui/README.MD` in the cloned repo.
+
+**What this does:** CitrineOS only accepts stations that exist in the database (unless auto-commissioning is enabled in docker config).
+
+---
+
+## 20. Reference — Ports
+
+| Port | Service | Expose publicly? | Purpose |
+|------|---------|------------------|---------|
+| 3000 | Operator UI | Via Nginx | Web dashboard |
+| 8080 | CitrineOS HTTP | Via Nginx | REST API, Swagger `/docs`, health `/health/ready` |
+| 8081 | CitrineOS WS | Yes (or via Nginx `/ocpp/`) | OCPP WebSocket, no auth |
+| 8082 | CitrineOS WS | As needed | OCPP WebSocket with HTTP Basic Auth |
+| 8083 | CitrineOS | Internal | Additional module endpoint |
+| 8443 | CitrineOS TLS | As needed | OCPP TLS (security profile 2) |
+| 8444 | CitrineOS mTLS | As needed | OCPP mTLS (security profile 3) |
+| 8090 | Hasura | Via Nginx | GraphQL API and console |
+| 5432 | PostgreSQL | Never | Database |
+| 5672 | RabbitMQ | Never | AMQP |
+| 15672 | RabbitMQ UI | Admin IP only | Management console |
+| 9000 / 9001 | MinIO | Never | S3 API / console |
+| 9229 | Node debugger | Never | Development only |
+
+---
+
+## 21. Reference — Environment Variables
+
+### Server bootstrap (most important)
+
+| Variable | Description |
+|----------|-------------|
+| `BOOTSTRAP_CITRINEOS_DATABASE_HOST` | PostgreSQL hostname |
+| `BOOTSTRAP_CITRINEOS_DATABASE_PORT` | Default `5432` |
+| `BOOTSTRAP_CITRINEOS_DATABASE_NAME` | Default `citrine` |
+| `BOOTSTRAP_CITRINEOS_DATABASE_USERNAME` | DB user |
+| `BOOTSTRAP_CITRINEOS_DATABASE_PASSWORD` | DB password |
+| `BOOTSTRAP_CITRINEOS_FILE_ACCESS_TYPE` | `local`, `s3`, or `gcp` |
+| `DB_STRATEGY` | Use `migrate` in production |
+| `APP_ENV` | `docker` when running in Docker |
+
+### Server runtime overrides
+
+Any config value can be overridden with `CITRINEOS_<path_with_underscores>`, e.g.:
+
+```
+CITRINEOS_util_messageBroker_amqp_url=amqp://user:pass@broker:5672
+```
+
+### Operator UI (build time)
+
+| Variable | Description |
+|----------|-------------|
+| `NEXT_PUBLIC_API_URL` | Hasura GraphQL HTTP endpoint |
+| `NEXT_PUBLIC_WS_URL` | Hasura GraphQL WebSocket endpoint |
+| `NEXT_PUBLIC_CITRINE_CORE_URL` | CitrineOS REST base URL |
+| `NEXTAUTH_URL` | Public URL of the UI (for sessions) |
+| `NEXTAUTH_SECRET` | Random secret for NextAuth |
+| `NEXT_PUBLIC_ADMIN_EMAIL` | Default admin email (generic auth) |
+| `ADMIN_PASSWORD` | Default admin password (generic auth) |
+| `NEXT_PUBLIC_AUTH_PROVIDER` | `generic` or `keycloak` |
+
+Full lists: `citrineos-core/apps/Server/README.md` and `citrineos-core/apps/operator-ui/src/lib/utils/config.ts`.
+
+---
+
+## 22. Troubleshooting
+
+### Containers not healthy after 5+ minutes
+
+```bash
+cd ~/citrine/citrineos-core/apps/Server
+docker compose logs citrine
+docker compose logs ocpp-db
+```
+
+**Common causes:** insufficient RAM on `t3.small`, migration failure, PostgreSQL data corruption.
+
+**Fix:** Ensure `t3.medium` or larger. If migrations failed, inspect logs and fix DB credentials before `docker compose up -d` again.
+
+### `docker compose` fails with path not found (`apps/server`)
+
+The root `docker-compose.yml` uses lowercase `apps/server` which fails on Linux. Use `apps/Server/docker-compose.yml` (Path A) or see Appendix A.
+
+### Operator UI shows wrong API URL / cannot connect
+
+`NEXT_PUBLIC_*` variables are set at **build time**. After changing URLs, rebuild the UI image (Phase 9).
+
+### Hasura returns errors
+
+```bash
+curl -s http://localhost:8090/healthz
+docker compose logs graphql-engine
+```
+
+**Common causes:** CitrineOS migrations not finished, wrong `HASURA_GRAPHQL_DATABASE_URL`.
+
+### Chargers cannot connect via WebSocket
+
+1. Security group allows port 8081 or 443 (for Nginx `wss://`).
+2. Station ID in URL matches a station in the Operator UI.
+3. Nginx `proxy_set_header Upgrade` and `Connection "Upgrade"` are set (Phase 14).
+4. For TLS chargers, use ports 8443/8444 or terminate TLS at Nginx.
+
+### Out of disk space
+
+```bash
+df -h
+docker system df
+```
+
+**Fix:** Expand EBS volume, prune unused images: `docker system prune -a` (careful in production).
+
+### EC2 instance unreachable after reboot
+
+- Re-associate Elastic IP if you did not use one.
+- Check security group still allows SSH from your IP.
+- `sudo systemctl status citrineos`
+
+---
+
+## Appendix A — Full Stack from Published Images (Path B)
+
+If you prefer pre-built images from GitHub Container Registry:
+
+### A.1 — Fix Linux path casing
+
+From the repo root:
+
+```bash
+cd ~/citrine/citrineos-core
+mkdir -p apps/server
+ln -sf ../Server/hasura-metadata apps/server/hasura-metadata
+mkdir -p data/postgresql/pgdata data/rabbitmq data/minio
+```
+
+**What this does:** The root compose mounts `./apps/server/hasura-metadata`. The symlink maps it to the real `apps/Server/hasura-metadata` directory.
+
+### A.2 — Start the full stack
+
+```bash
+docker compose up -d
+```
+
+**What this does:** Pulls `ghcr.io/citrineos/citrineos-server:latest` and `ghcr.io/citrineos/citrineos-operator-ui:latest`.
+
+### A.3 — Rebuild UI for production URLs
+
+The published UI image defaults to `localhost`. For EC2, still follow [Phase 9](#13-phase-9--configure-the-operator-ui-for-your-public-url) to build a custom UI image.
+
+---
+
+## Appendix B — Useful Commands
+
+```bash
+# Status
+cd ~/citrine/citrineos-core/apps/Server && docker compose ps
+
+# Logs
+docker compose logs -f citrine
+docker compose logs -f graphql-engine
+
+# Restart stack
+docker compose restart
+
+# Stop stack
+docker compose down
+
+# Update to latest code
+cd ~/citrine/citrineos-core && git pull
+cd apps/Server && docker compose up -d --build
+
+# UI container
+docker logs -f citrine-ui
+docker restart citrine-ui
+```
+
+---
+
+## Related Documentation
+
+- CitrineOS project docs: https://citrineos.github.io
+- Repository README: `citrineos-core/README.md`
+- Server README: `citrineos-core/apps/Server/README.md`
+- Operator UI README: `citrineos-core/apps/operator-ui/README.MD`
+
+---
+
+*Guide version: 2026-06-28 — targets CitrineOS Core monorepo with Docker Compose on Ubuntu 22.04 EC2.*
